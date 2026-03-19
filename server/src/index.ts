@@ -4,11 +4,13 @@ import path from 'path';
 import fs from 'fs';
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+
+// Load port from environment or use default from meta_npm.json
+const PORT = process.env.PORT || process.env.BACKEND_PORT || 3001;
 
 // Middleware
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '50mb' }));
 
 // Ensure data directory exists
 const dataDir = path.join(__dirname, '..', 'data');
@@ -50,7 +52,10 @@ syncInstancesWithDocker().catch(err => {
 });
 
 app.listen(PORT, () => {
-  console.log(`✅ Server running on http://localhost:${PORT}`);
+  console.log(`✅ QRAKEN QLever Deployer Backend running on http://localhost:${PORT}`);
   console.log(`📁 Data directory: ${dataDir}`);
   console.log(`🚀 Multi-instance support enabled`);
+  if (process.env.FRONTEND_PORT) {
+    console.log(`🌐 Frontend expected at: http://localhost:${process.env.FRONTEND_PORT}`);
+  }
 });

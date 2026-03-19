@@ -12,6 +12,32 @@ const DEFAULT_PORT = 7001;
 const IS_ARM64 = os.arch() === 'arm64';
 let DOCKER_PLATFORM: string | undefined = undefined;
 
+/**
+ * Detect the RDF file format from file extensions.
+ * Supports: ttl, nt, nq.
+ */
+function detectFileFormat(files: string[]): string {
+  const extToFormat: Record<string, string> = {
+    '.ttl': 'ttl',
+    '.nt': 'nt',
+    '.nq': 'nq',
+  };
+
+  const formats = new Set(
+    files.map(f => {
+      const ext = path.extname(f).toLowerCase();
+      return extToFormat[ext] || 'ttl';
+    })
+  );
+
+  if (formats.size > 1) {
+    console.warn('⚠️ Mixed file formats detected, using the first file\'s format');
+  }
+
+  const ext = path.extname(files[0]).toLowerCase();
+  return extToFormat[ext] || 'ttl';
+}
+
 interface QleverState {
   containerId: string | null;
   phase: 'idle' | 'indexing' | 'running' | 'error';
@@ -79,22 +105,25 @@ export async function buildIndexAndStartServer(
     fs.mkdirSync(workDir, { recursive: true });
   }
 
-  // Merge input files
-  const inputFile = path.join(workDir, 'input.ttl');
-  const writeStream = fs.createWriteStream(inputFile);
-  
-  for (const file of files) {
-    const content = fs.readFileSync(file);
-    writeStream.write(content);
+  // Copy each input file separately to the work directory (do NOT concatenate!)
+  // Concatenating TTL files causes QLever's parallel parser to fail when it
+  // encounters @prefix declarations in the middle of the stream.
+  const containerInputFiles: string[] = [];
+  for (let i = 0; i < files.length; i++) {
+    const srcFile = files[i];
+    const ext = path.extname(srcFile).toLowerCase();
+    const destName = `input_${i}${ext}`;
+    fs.copyFileSync(srcFile, path.join(workDir, destName));
+    containerInputFiles.push(`/data/${destName}`);
   }
-  writeStream.end();
-  
-  await new Promise<void>(resolve => writeStream.on('finish', () => resolve()));
 
-  // Create settings.json for IndexBuilderMain with input file configuration
+  // Detect file format from extensions
+  const fileFormat = detectFileFormat(files);
+
+  // Create settings.json for IndexBuilderMain
+  // Note: input-files is NOT read by IndexBuilderMain binary directly;
+  // it's only used by the QLever Python orchestrator. We pass files via CLI.
   const settingsJson = {
-    "input-files": ["/data/input.ttl"],
-    "file-format": "ttl",
     "prefixes-external": [],
     "ascii-prefixes-only": false,
     "num-triples-per-batch": 100000
@@ -105,27 +134,28 @@ export async function buildIndexAndStartServer(
     JSON.stringify(settingsJson, null, 2)
   );
 
-  console.log(`📝 Building index for ${files.length} file(s)...`);
+  // Build the glob pattern for input files (e.g. /data/input_*.nq)
+  const inputExt = path.extname(files[0]).toLowerCase();
+  const inputGlob = `/data/input_*${inputExt}`;
+
+  console.log(`📝 Building index for ${files.length} file(s) (format: ${fileFormat}, glob: ${inputGlob})...`);
 
   // Build index using IndexBuilderMain directly
-  // This runs the actual binary inside the container, not the qlever orchestrator
+  // We use sh -c as entrypoint so the glob pattern gets shell-expanded
   const uid = process.getuid?.() || 1000;
   const gid = process.getgid?.() || 1000;
   
-  // We need to override the entrypoint to run the binary directly
-  // Use --kg-input-file instead of stdin piping
-  // Build all 6 permutations for full query support and patterns
+  const indexCmd = `/qlever/IndexBuilderMain` +
+    ` --index-basename /data/${datasetName}` +
+    ` --settings-file /data/${datasetName}.settings.json` +
+    ` --kg-input-file ${inputGlob}` +
+    ` --file-format ${fileFormat}`;
+
   const indexContainer = await docker.createContainer({
     Image: QLEVER_IMAGE,
-    Entrypoint: ['/qlever/IndexBuilderMain'],  // Direct binary path
-    Cmd: [
-      '--index-basename', `/data/${datasetName}`,
-      '--kg-input-file', '/data/input.ttl',
-      '--settings-file', `/data/${datasetName}.settings.json`,
-      '--file-format', 'ttl'
-      // Removed --only-pso-and-pos-permutations to build all 6 permutations
-    ],
-    User: `${uid}:${gid}`,  // Use Docker's User field like -u flag
+    Entrypoint: ['sh', '-c'],
+    Cmd: [indexCmd],
+    User: `${uid}:${gid}`,
     WorkingDir: '/data',
     HostConfig: {
       Binds: [`${workDir}:/data:rw`],

@@ -8,6 +8,32 @@ import { instanceRegistry } from './instance-registry';
 const docker = new Docker();
 const QLEVER_IMAGE = 'adfreiburg/qlever';
 
+/**
+ * Detect the RDF file format from file extensions.
+ * All files must be the same format. Supports: ttl, nt, nq.
+ */
+function detectFileFormat(files: string[]): string {
+  const extToFormat: Record<string, string> = {
+    '.ttl': 'ttl',
+    '.nt': 'nt',
+    '.nq': 'nq',
+  };
+
+  const formats = new Set(
+    files.map(f => {
+      const ext = path.extname(f).toLowerCase();
+      return extToFormat[ext] || 'ttl'; // default to ttl
+    })
+  );
+
+  if (formats.size > 1) {
+    console.warn('⚠️ Mixed file formats detected, using the first file\'s format');
+  }
+
+  const ext = path.extname(files[0]).toLowerCase();
+  return extToFormat[ext] || 'ttl';
+}
+
 export async function checkDockerAvailable(): Promise<boolean> {
   try {
     await docker.ping();
@@ -68,22 +94,25 @@ export async function createAndStartInstance(
   instanceRegistry.update(instanceId, { status: 'indexing' });
 
   try {
-    // Merge input files
-    const inputFile = path.join(workDir, 'input.ttl');
-    const writeStream = fs.createWriteStream(inputFile);
-    
-    for (const file of files) {
-      const content = fs.readFileSync(file);
-      writeStream.write(content);
+    // Copy each input file separately to the work directory (do NOT concatenate!)
+    // Concatenating TTL files causes QLever's parallel parser to fail when it
+    // encounters @prefix declarations in the middle of the stream.
+    const containerInputFiles: string[] = [];
+    for (let i = 0; i < files.length; i++) {
+      const srcFile = files[i];
+      const ext = path.extname(srcFile).toLowerCase();
+      const destName = `input_${i}${ext}`;
+      fs.copyFileSync(srcFile, path.join(workDir, destName));
+      containerInputFiles.push(`/data/${destName}`);
     }
-    writeStream.end();
-    
-    await new Promise<void>(resolve => writeStream.on('finish', () => resolve()));
+
+    // Detect file format from extensions
+    const fileFormat = detectFileFormat(files);
 
     // Create settings.json for IndexBuilderMain
+    // Note: input-files is NOT read by IndexBuilderMain binary directly;
+    // it's only used by the QLever Python orchestrator. We pass files via CLI.
     const settingsJson = {
-      "input-files": ["/data/input.ttl"],
-      "file-format": "ttl",
       "prefixes-external": [],
       "ascii-prefixes-only": false,
       "num-triples-per-batch": 100000
@@ -94,21 +123,27 @@ export async function createAndStartInstance(
       JSON.stringify(settingsJson, null, 2)
     );
 
-    console.log(`📝 [${instance.name}] Building index for ${files.length} file(s)...`);
+    // Build the glob pattern for input files (e.g. /data/input_*.nq)
+    const inputExt = path.extname(files[0]).toLowerCase();
+    const inputGlob = `/data/input_*${inputExt}`;
+
+    console.log(`📝 [${instance.name}] Building index for ${files.length} file(s) (format: ${fileFormat}, glob: ${inputGlob})...`);
 
     // Build index
+    // We use sh -c as entrypoint so the glob pattern gets shell-expanded
     const uid = process.getuid?.() || 1000;
     const gid = process.getgid?.() || 1000;
     
+    const indexCmd = `/qlever/IndexBuilderMain` +
+      ` --index-basename /data/${instance.name}` +
+      ` --settings-file /data/${instance.name}.settings.json` +
+      ` --kg-input-file ${inputGlob}` +
+      ` --file-format ${fileFormat}`;
+
     const indexContainer = await docker.createContainer({
       Image: QLEVER_IMAGE,
-      Entrypoint: ['/qlever/IndexBuilderMain'],
-      Cmd: [
-        '--index-basename', `/data/${instance.name}`,
-        '--kg-input-file', '/data/input.ttl',
-        '--settings-file', `/data/${instance.name}.settings.json`,
-        '--file-format', 'ttl'
-      ],
+      Entrypoint: ['sh', '-c'],
+      Cmd: [indexCmd],
       User: `${uid}:${gid}`,
       WorkingDir: '/data',
       HostConfig: {
