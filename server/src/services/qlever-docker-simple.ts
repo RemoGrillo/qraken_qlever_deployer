@@ -145,7 +145,12 @@ export async function buildIndexAndStartServer(
   const uid = process.getuid?.() || 1000;
   const gid = process.getgid?.() || 1000;
   
-  const indexCmd = `/qlever/IndexBuilderMain` +
+  // Resolve IndexBuilderMain via $PATH with fallbacks to /app/ and /qlever/
+  // so we work across old and new `adfreiburg/qlever` image layouts.
+  const indexCmd =
+    `(command -v IndexBuilderMain >/dev/null 2>&1 && IndexBuilderMain ` +
+    `|| /app/IndexBuilderMain 2>/dev/null ` +
+    `|| /qlever/IndexBuilderMain)` +
     ` --index-basename /data/${datasetName}` +
     ` --settings-file /data/${datasetName}.settings.json` +
     ` --kg-input-file ${inputGlob}` +

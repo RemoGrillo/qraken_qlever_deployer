@@ -1,24 +1,171 @@
-import { exec } from 'child_process';
 import path from 'path';
 import fs from 'fs';
-import { promisify } from 'util';
-
-const execAsync = promisify(exec);
+import { RdfXmlParser } from 'rdfxml-streaming-parser';
+import { Writer, DataFactory } from 'n3';
 
 /**
- * Check if the `rapper` CLI tool (from raptor2) is available on the system.
+ * Pure‑JS replacement for the previous rapper/raptor2 CLI integration.
+ *
+ * We use:
+ *   - `rdfxml-streaming-parser` (streaming RDF/XML parser, pure JS)
+ *   - `n3` (streaming N-Triples writer)
+ *
+ * The exported API is kept backwards compatible with the old rapper-based
+ * implementation so callers (upload route, client) don't need to change.
+ */
+
+/**
+ * Backwards‑compatible stub. With the pure‑JS converter, the tool is always
+ * available (no external binary needed). Kept so the `/converter-status`
+ * endpoint and the client's `converterAvailable` check keep working.
  */
 export async function isRapperAvailable(): Promise<boolean> {
-  try {
-    await execAsync('rapper --version');
-    return true;
-  } catch {
-    return false;
-  }
+  return true;
 }
 
 /**
- * Convert a single RDF/XML file (.rdf) to N-Triples (.nt) using `rapper`.
+ * Build a stream pipeline that parses RDF/XML from `inputPath` and pipes
+ * N‑Triples into the given writable. Resolves when done.
+ *
+ * Emits periodic progress lines so callers can see something is happening
+ * on large files (% of bytes consumed + throughput MB/s).
+ */
+async function streamRdfXmlToNTriples(
+  inputPath: string,
+  writable: NodeJS.WritableStream
+): Promise<{ tripleCount: number; parseErrors: number; elapsedMs: number }> {
+  const baseIRI = `file://${path.resolve(inputPath)}`;
+  const parser = new RdfXmlParser({ baseIRI });
+
+  // n3 Writer in N-Triples mode. Using format: 'N-Triples' disables prefixes
+  // and writes one triple per line, which is exactly what QLever wants.
+  const writer = new Writer(writable as any, { format: 'N-Triples', end: false });
+
+  let tripleCount = 0;
+  let parseErrors = 0;
+  let bytesRead = 0;
+
+  const totalBytes = fs.statSync(inputPath).size;
+  const started = Date.now();
+
+  // Throttled progress logger: fire at most every 1s, and only for files
+  // larger than ~5 MB (small files finish before the first tick anyway).
+  const progressEvery = 1000; // ms
+  let lastLog = started;
+  const maybeLogProgress = () => {
+    if (totalBytes < 5 * 1024 * 1024) return;
+    const now = Date.now();
+    if (now - lastLog < progressEvery) return;
+    lastLog = now;
+    const pct = totalBytes > 0 ? Math.min(100, (bytesRead / totalBytes) * 100) : 0;
+    const elapsedS = (now - started) / 1000;
+    const mbPerSec = elapsedS > 0 ? bytesRead / (1024 * 1024) / elapsedS : 0;
+    const etaS =
+      bytesRead > 0 && totalBytes > bytesRead
+        ? ((totalBytes - bytesRead) / bytesRead) * elapsedS
+        : 0;
+    console.log(
+      `   ⏱  ${path.basename(inputPath)}: ${pct.toFixed(1)}% · ` +
+        `${tripleCount.toLocaleString()} triples · ` +
+        `${mbPerSec.toFixed(1)} MB/s · ` +
+        `eta ~${formatDuration(etaS)}`
+    );
+  };
+
+  await new Promise<void>((resolve, reject) => {
+    const input = fs.createReadStream(inputPath, {
+      highWaterMark: 1024 * 1024, // 1 MiB chunks — good balance for GB-sized files
+    });
+
+    input.on('data', (chunk) => {
+      bytesRead += chunk.length;
+      maybeLogProgress();
+    });
+
+    input.on('error', reject);
+
+    // Back-pressure handling: if the output WriteStream says it's full
+    // (write() returns false), pause the RDF/XML parser (and therefore the
+    // upstream file read) until the 'drain' event. Without this, on
+    // multi-GB files the N3 Writer buffer grows unbounded and Node runs
+    // out of heap.
+    let paused = false;
+    const out = writable as NodeJS.WritableStream & {
+      writableNeedDrain?: boolean;
+    };
+    out.on('drain', () => {
+      if (paused) {
+        paused = false;
+        (parser as any).resume?.();
+      }
+    });
+
+    parser.on('data', (quad) => {
+      try {
+        // N-Triples has no named graphs — force default graph so the writer
+        // won't try to emit them (shouldn't happen for RDF/XML anyway).
+        const q = DataFactory.quad(
+          quad.subject,
+          quad.predicate,
+          quad.object,
+          DataFactory.defaultGraph()
+        );
+        writer.addQuad(q);
+        tripleCount++;
+
+        // The n3 Writer writes synchronously to the underlying stream,
+        // so if the stream is saturated, `writableNeedDrain` flips to
+        // true. Pause the parser until it drains.
+        if ((writable as NodeJS.WritableStream & { writableNeedDrain?: boolean })
+          .writableNeedDrain && !paused) {
+          paused = true;
+          (parser as any).pause?.();
+        }
+      } catch (err) {
+        parseErrors++;
+        console.warn(`   ⚠️  skipping malformed triple: ${(err as Error).message}`);
+      }
+    });
+
+    parser.on('error', (err) => {
+      parseErrors++;
+      // Match the old rapper behavior: warn but keep whatever we've produced.
+      console.warn(`   ⚠️  RDF/XML parse error in ${path.basename(inputPath)}: ${err.message}`);
+      // Don't reject — let the stream finish if possible.
+    });
+
+    parser.on('end', () => {
+      // Flush the N3 writer. In N-Triples mode with end:false the writer
+      // doesn't close the underlying stream; calling end() just flushes
+      // any buffered output.
+      writer.end((err) => {
+        if (err) return reject(err);
+        resolve();
+      });
+    });
+
+    input.pipe(parser as unknown as NodeJS.WritableStream);
+  });
+
+  return { tripleCount, parseErrors, elapsedMs: Date.now() - started };
+}
+
+/** Human-readable duration ("2m 14s", "45s", "1h 3m"). */
+function formatDuration(seconds: number): string {
+  if (!isFinite(seconds) || seconds < 0) return '?';
+  if (seconds < 1) return '<1s';
+  const s = Math.round(seconds);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rs = s % 60;
+  if (m < 60) return rs ? `${m}m ${rs}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return rm ? `${h}h ${rm}m` : `${h}h`;
+}
+
+/**
+ * Convert a single RDF/XML file (.rdf) to N-Triples (.nt).
  * Returns the path to the converted .nt file.
  */
 export async function convertRdfToNt(inputPath: string): Promise<string> {
@@ -28,26 +175,34 @@ export async function convertRdfToNt(inputPath: string): Promise<string> {
 
   console.log(`🔄 Converting ${path.basename(inputPath)} → ${baseName}.nt ...`);
 
+  const out = fs.createWriteStream(outputPath, { encoding: 'utf-8' });
+
   try {
-    const { stdout, stderr } = await execAsync(
-      `rapper -i rdfxml -o ntriples "${inputPath}"`,
-      { maxBuffer: 500 * 1024 * 1024 } // 500 MB buffer for large files
-    );
+    const { tripleCount, parseErrors } = await streamRdfXmlToNTriples(inputPath, out);
 
-    // rapper outputs triples to stdout
-    fs.writeFileSync(outputPath, stdout, 'utf-8');
-
-    if (stderr) {
-      console.log(`   ℹ️  rapper: ${stderr.trim()}`);
-    }
+    await new Promise<void>((resolve, reject) => {
+      out.end(() => resolve());
+      out.on('error', reject);
+    });
 
     const stats = fs.statSync(outputPath);
-    console.log(`   ✅ Converted successfully (${(stats.size / (1024 * 1024)).toFixed(2)} MB)`);
+    console.log(
+      `   ✅ Converted successfully (${tripleCount} triples, ` +
+        `${(stats.size / (1024 * 1024)).toFixed(2)} MB)` +
+        (parseErrors > 0 ? ` — ${parseErrors} warning(s)` : '')
+    );
 
     return outputPath;
   } catch (error: any) {
+    // Close the output stream if still open
+    try {
+      out.destroy();
+    } catch {
+      // ignore
+    }
+
     if (fs.existsSync(outputPath) && fs.statSync(outputPath).size > 0) {
-      console.warn(`   ⚠️ rapper reported errors but produced output. Using partial result.`);
+      console.warn(`   ⚠️ parser reported errors but produced output. Using partial result.`);
       return outputPath;
     }
 
@@ -58,30 +213,41 @@ export async function convertRdfToNt(inputPath: string): Promise<string> {
 }
 
 /**
- * Convert a single RDF/XML file and append the output to an existing file.
- * Used for merging multiple .rdf files into one .nt output.
+ * Convert a single RDF/XML file and append the N-Triples output to an
+ * existing file. Used for merging multiple .rdf files into one .nt output.
  */
-export async function convertRdfAndAppend(inputPath: string, outputPath: string): Promise<void> {
-  console.log(`🔄 Converting ${path.basename(inputPath)} → appending to ${path.basename(outputPath)} ...`);
+export async function convertRdfAndAppend(
+  inputPath: string,
+  outputPath: string
+): Promise<void> {
+  console.log(
+    `🔄 Converting ${path.basename(inputPath)} → appending to ${path.basename(outputPath)} ...`
+  );
+
+  const out = fs.createWriteStream(outputPath, { flags: 'a', encoding: 'utf-8' });
 
   try {
-    const { stdout, stderr } = await execAsync(
-      `rapper -i rdfxml -o ntriples "${inputPath}"`,
-      { maxBuffer: 500 * 1024 * 1024 }
+    const { tripleCount, parseErrors } = await streamRdfXmlToNTriples(inputPath, out);
+
+    await new Promise<void>((resolve, reject) => {
+      out.end(() => resolve());
+      out.on('error', reject);
+    });
+
+    console.log(
+      `   ✅ Appended ${tripleCount} triple(s)` +
+        (parseErrors > 0 ? ` (${parseErrors} warning(s))` : '')
     );
-
-    // Append to the merged output file
-    fs.appendFileSync(outputPath, stdout, 'utf-8');
-
-    if (stderr) {
-      console.log(`   ℹ️  rapper: ${stderr.trim()}`);
-    }
-
-    console.log(`   ✅ Appended successfully`);
   } catch (error: any) {
-    // rapper may still produce partial output on stderr exit
-    console.warn(`   ⚠️ rapper error for ${path.basename(inputPath)}: ${error.message || error}`);
-    // Don't throw — continue with other files
+    try {
+      out.destroy();
+    } catch {
+      // ignore
+    }
+    // Don't throw — continue with other files (matches old rapper behavior).
+    console.warn(
+      `   ⚠️ parser error for ${path.basename(inputPath)}: ${error.message || error}`
+    );
   }
 }
 
@@ -112,16 +278,22 @@ export async function convertRdfFiles(
 
 /**
  * Convert multiple RDF/XML files and merge them all into a single .nt file.
+ *
  * @param rdfFilePaths - array of .rdf file paths to convert
- * @param outputDir - directory where the merged file will be created
- * @param outputName - name for the output file (without extension)
+ * @param outputDir    - directory where the merged file will be created
+ * @param outputName   - name for the output file (without extension)
  * @returns path to the merged .nt file
  */
 export async function convertAndMergeRdfFiles(
   rdfFilePaths: string[],
   outputDir: string,
   outputName: string
-): Promise<{ mergedPath: string; convertedCount: number; errorCount: number; errors: string[] }> {
+): Promise<{
+  mergedPath: string;
+  convertedCount: number;
+  errorCount: number;
+  errors: string[];
+}> {
   const mergedPath = path.join(outputDir, `${outputName}.nt`);
   let convertedCount = 0;
   let errorCount = 0;
@@ -130,7 +302,9 @@ export async function convertAndMergeRdfFiles(
   // Create/clear the output file
   fs.writeFileSync(mergedPath, '', 'utf-8');
 
-  console.log(`🔄 Converting and merging ${rdfFilePaths.length} RDF/XML file(s) → ${outputName}.nt ...`);
+  console.log(
+    `🔄 Converting and merging ${rdfFilePaths.length} RDF/XML file(s) → ${outputName}.nt ...`
+  );
 
   for (const rdfPath of rdfFilePaths) {
     try {
@@ -145,8 +319,8 @@ export async function convertAndMergeRdfFiles(
   const stats = fs.statSync(mergedPath);
   console.log(
     `✅ Merged ${convertedCount}/${rdfFilePaths.length} file(s) into ${outputName}.nt ` +
-    `(${(stats.size / (1024 * 1024)).toFixed(2)} MB)` +
-    (errorCount > 0 ? ` — ${errorCount} error(s)` : '')
+      `(${(stats.size / (1024 * 1024)).toFixed(2)} MB)` +
+      (errorCount > 0 ? ` — ${errorCount} error(s)` : '')
   );
 
   return { mergedPath, convertedCount, errorCount, errors };
@@ -156,7 +330,5 @@ export async function convertAndMergeRdfFiles(
  * Check which uploaded file paths are .rdf files.
  */
 export function findRdfFiles(filePaths: string[]): string[] {
-  return filePaths.filter(
-    (f) => path.extname(f).toLowerCase() === '.rdf'
-  );
+  return filePaths.filter((f) => path.extname(f).toLowerCase() === '.rdf');
 }

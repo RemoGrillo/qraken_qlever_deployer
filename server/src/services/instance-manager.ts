@@ -134,7 +134,15 @@ export async function createAndStartInstance(
     const uid = process.getuid?.() || 1000;
     const gid = process.getgid?.() || 1000;
     
-    const indexCmd = `/qlever/IndexBuilderMain` +
+    // IMPORTANT: don't hard-code a path like `/qlever/IndexBuilderMain`.
+    // Newer `adfreiburg/qlever` images ship the binary in `/app/` (and put
+    // it on $PATH), while older tags kept it in `/qlever/`. Calling it by
+    // bare name lets the shell resolve it via $PATH regardless of the tag,
+    // and we fall back to the old path for really old images.
+    const indexCmd =
+      `(command -v IndexBuilderMain >/dev/null 2>&1 && IndexBuilderMain ` +
+      `|| /app/IndexBuilderMain 2>/dev/null ` +
+      `|| /qlever/IndexBuilderMain)` +
       ` --index-basename /data/${instance.name}` +
       ` --settings-file /data/${instance.name}.settings.json` +
       ` --kg-input-file ${inputGlob}` +
@@ -152,22 +160,47 @@ export async function createAndStartInstance(
     });
 
     await indexContainer.start();
-    
+
+    // Capture the log stream: stream to console (live) AND keep the tail
+    // so we can surface it in the error message if the build fails. Without
+    // this the user only sees "Index building failed with code 127" with no
+    // hint of what actually went wrong inside the container.
     const logStream = await indexContainer.logs({
       follow: true,
       stdout: true,
-      stderr: true
+      stderr: true,
     });
-    
+
+    const logTail: string[] = [];
+    const MAX_TAIL_LINES = 80;
     logStream.on('data', (chunk) => {
-      console.log(`[${instance.name} Index]`, chunk.toString());
+      const text = chunk.toString();
+      console.log(`[${instance.name} Index]`, text);
+      // Keep last N lines for the error message
+      const lines = text.split('\n').filter((l: string) => l.length > 0);
+      for (const line of lines) {
+        logTail.push(line);
+        if (logTail.length > MAX_TAIL_LINES) logTail.shift();
+      }
     });
 
     const indexResult = await indexContainer.wait();
     await indexContainer.remove();
 
     if (indexResult.StatusCode !== 0) {
-      throw new Error(`Index building failed with code ${indexResult.StatusCode}`);
+      const code = indexResult.StatusCode;
+      const hint =
+        code === 127
+          ? ' (exit 127 = "command not found" in container; likely Docker VM disk full, ' +
+            'a missing binary in the QLever image, or a broken glob)'
+          : code === 137
+          ? ' (exit 137 = SIGKILL, usually OOM — give Docker more memory)'
+          : '';
+      const tail = logTail.length
+        ? `\n\n── Last ${logTail.length} log line(s) from QLever IndexBuilder ──\n` +
+          logTail.join('\n')
+        : '';
+      throw new Error(`Index building failed with code ${code}${hint}${tail}`);
     }
 
     console.log(`✅ [${instance.name}] Index built successfully`);
@@ -216,18 +249,24 @@ export async function startInstance(instanceId: string): Promise<string> {
     // Container doesn't exist, that's fine
   }
 
+  // Same reasoning as for IndexBuilderMain: resolve the binary via $PATH
+  // (with fallbacks to /app/ and /qlever/) so we work across image versions.
+  const serverCmd =
+    `exec "$(command -v ServerMain 2>/dev/null ` +
+    `|| (test -x /app/ServerMain && echo /app/ServerMain) ` +
+    `|| echo /qlever/ServerMain)" ` +
+    `--index-basename /data/${instance.name} ` +
+    `-j 4 ` +
+    `--port ${instance.port} ` +
+    `-s 30s ` +
+    `-m 2G ` +
+    `-c 1G`;
+
   const serverContainer = await docker.createContainer({
     name: containerName,
     Image: QLEVER_IMAGE,
-    Entrypoint: ['/qlever/ServerMain'],
-    Cmd: [
-      '--index-basename', `/data/${instance.name}`,
-      '-j', '4',
-      '--port', String(instance.port),
-      '-s', '30s',
-      '-m', '2G',
-      '-c', '1G'
-    ],
+    Entrypoint: ['sh', '-c'],
+    Cmd: [serverCmd],
     User: `${uid}:${gid}`,
     WorkingDir: '/data',
     ExposedPorts: {

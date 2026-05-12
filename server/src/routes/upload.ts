@@ -101,14 +101,8 @@ router.post('/convert', async (req, res) => {
       return res.status(400).json({ error: 'No file paths provided' });
     }
 
-    // Verify rapper is available
-    const rapperAvailable = await isRapperAvailable();
-    if (!rapperAvailable) {
-      return res.status(503).json({
-        error:
-          'The rapper tool (raptor2) is not installed. Install it with: brew install raptor',
-      });
-    }
+    // The converter is pure‑JS now (rdfxml-streaming-parser + n3),
+    // so it's always available — no external binary required.
 
     // Only convert .rdf files
     const rdfFiles = findRdfFiles(filePaths);

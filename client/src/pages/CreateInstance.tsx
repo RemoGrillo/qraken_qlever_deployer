@@ -109,15 +109,9 @@ export default function CreateInstance() {
       return;
     }
 
-    // If there are .rdf files, show the conversion dialog first
+    // If there are .rdf files, show the conversion dialog first.
+    // (The converter is now pure‑JS — no external tool required.)
     if (hasRdfFiles && !pendingSubmit) {
-      if (!converterAvailable) {
-        setError(
-          'Your selection includes .rdf (RDF/XML) files but the converter tool (rapper/raptor2) is not installed. ' +
-            'Install it with: brew install raptor  — then restart the server.'
-        );
-        return;
-      }
       setShowConvertDialog(true);
       return;
     }
@@ -503,16 +497,7 @@ export default function CreateInstance() {
                       <code className="bg-amber-100 dark:bg-amber-900/40 px-1 rounded">
                         {name.trim() || '<instance-name>'}.nt
                       </code>{' '}
-                      file using{' '}
-                      <code className="bg-amber-100 dark:bg-amber-900/40 px-1 rounded">rapper</code>.
-                      {converterAvailable === false && (
-                        <span className="block mt-1 text-red-600 dark:text-red-400 font-medium">
-                          ⚠️ The rapper tool is not installed. Run:{' '}
-                          <code className="bg-red-100 dark:bg-red-900/40 px-1 rounded">
-                            brew install raptor
-                          </code>
-                        </span>
-                      )}
+                      file using the built-in streaming RDF/XML parser.
                     </p>
                   </div>
                 </div>
@@ -729,10 +714,9 @@ export default function CreateInstance() {
               </div>
 
               <p className="text-sm text-slate-600 dark:text-slate-400">
-                The conversion uses{' '}
-                <code className="bg-slate-100 dark:bg-slate-700 px-1 rounded">rapper</code> to
-                convert each file and merge them into a single N-Triples output. This may take a
-                moment depending on file sizes.
+                The conversion uses a built-in streaming RDF/XML parser to convert each file and
+                merge them into a single N-Triples output. This may take a moment depending on
+                file sizes.
               </p>
             </div>
 
