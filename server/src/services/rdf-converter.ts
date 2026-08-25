@@ -327,8 +327,44 @@ export async function convertAndMergeRdfFiles(
 }
 
 /**
- * Check which uploaded file paths are .rdf files.
+ * Cheap synchronous sniff: does this file look like RDF/XML?
+ *
+ * We read only the first chunk and look for an XML declaration or an
+ * `<rdf:RDF>` / `<RDF` root element. Used to decide whether a `.owl` file
+ * needs conversion, because an OWL ontology may be serialised as RDF/XML
+ * (needs conversion) *or* as Turtle (QLever can index it directly, so
+ * converting it with the RDF/XML parser would silently drop every triple).
+ */
+function looksLikeRdfXml(filePath: string): boolean {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(1024);
+      const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
+      const head = buf.toString('utf-8', 0, bytes);
+      return /^\s*(<\?xml|<!--|<rdf:RDF|<RDF[\s>])/i.test(head) || /<rdf:RDF[\s>]/i.test(head);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    // If we can't read it, fall back to treating it as RDF/XML (same as .rdf).
+    return true;
+  }
+}
+
+/**
+ * Check which uploaded file paths hold RDF/XML data that needs converting
+ * to N-Triples before QLever can index it.
+ *
+ * `.rdf` is RDF/XML by convention. `.owl` is content-sniffed: only the
+ * RDF/XML ontologies are converted; Turtle-serialised `.owl` files pass
+ * through and are indexed directly (as ttl).
  */
 export function findRdfFiles(filePaths: string[]): string[] {
-  return filePaths.filter((f) => path.extname(f).toLowerCase() === '.rdf');
+  return filePaths.filter((f) => {
+    const ext = path.extname(f).toLowerCase();
+    if (ext === '.rdf') return true;
+    if (ext === '.owl') return looksLikeRdfXml(f);
+    return false;
+  });
 }

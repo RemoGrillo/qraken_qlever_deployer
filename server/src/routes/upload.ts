@@ -32,12 +32,13 @@ const storage = multer.diskStorage({
 const upload = multer({
   storage,
   fileFilter: (req, file, cb) => {
-    // Accept .nt, .ttl, .nq, and .rdf (RDF/XML) files
+    // Accept .nt, .ttl, .nq, .rdf (RDF/XML) and .owl (ontology, usually
+    // RDF/XML but sometimes Turtle) files.
     const ext = path.extname(file.originalname).toLowerCase();
-    if (ext === '.nt' || ext === '.ttl' || ext === '.nq' || ext === '.rdf') {
+    if (ext === '.nt' || ext === '.ttl' || ext === '.nq' || ext === '.rdf' || ext === '.owl') {
       cb(null, true);
     } else {
-      cb(new Error('Only .nt, .ttl, .nq, and .rdf files are allowed'));
+      cb(new Error('Only .nt, .ttl, .nq, .rdf, and .owl files are allowed'));
     }
   },
 });

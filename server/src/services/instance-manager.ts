@@ -9,29 +9,23 @@ const docker = new Docker();
 const QLEVER_IMAGE = 'adfreiburg/qlever';
 
 /**
- * Detect the RDF file format from file extensions.
- * All files must be the same format. Supports: ttl, nt, nq.
+ * Map an RDF file extension to the QLever `--file-format` value.
+ *
+ * QLever's IndexBuilder only understands nt|ttl|nq. RDF/XML inputs
+ * (.rdf/.owl) are converted to N-Triples *upstream* (see rdf-converter.ts),
+ * so if a `.owl` ever reaches this point it is a Turtle-serialised ontology
+ * and is treated as ttl.
  */
-function detectFileFormat(files: string[]): string {
-  const extToFormat: Record<string, string> = {
-    '.ttl': 'ttl',
-    '.nt': 'nt',
-    '.nq': 'nq',
-  };
+const EXT_TO_FORMAT: Record<string, string> = {
+  '.ttl': 'ttl',
+  '.nt': 'nt',
+  '.nq': 'nq',
+  '.owl': 'ttl',
+};
 
-  const formats = new Set(
-    files.map(f => {
-      const ext = path.extname(f).toLowerCase();
-      return extToFormat[ext] || 'ttl'; // default to ttl
-    })
-  );
-
-  if (formats.size > 1) {
-    console.warn('⚠️ Mixed file formats detected, using the first file\'s format');
-  }
-
-  const ext = path.extname(files[0]).toLowerCase();
-  return extToFormat[ext] || 'ttl';
+function formatForFile(file: string): string {
+  const ext = path.extname(file).toLowerCase();
+  return EXT_TO_FORMAT[ext] || 'ttl';
 }
 
 export async function checkDockerAvailable(): Promise<boolean> {
@@ -84,7 +78,15 @@ export async function createAndStartInstance(
   }
 
   const workDir = instance.datasetPath;
-  
+
+  // Use the (already sanitized) dataset directory name as the QLever index
+  // basename inside the container. instance.name may contain spaces or other
+  // shell-special characters (e.g. "desmos both 9 luglio"); interpolating it
+  // raw into the `sh -c` command would split on spaces and corrupt argument
+  // parsing (QLever would try to open "/data/desmos" as an input file). The
+  // directory name is guaranteed to match /^[a-zA-Z0-9_-]+$/.
+  const safeName = path.basename(workDir);
+
   // Create work directory
   if (!fs.existsSync(workDir)) {
     fs.mkdirSync(workDir, { recursive: true });
@@ -97,17 +99,25 @@ export async function createAndStartInstance(
     // Copy each input file separately to the work directory (do NOT concatenate!)
     // Concatenating TTL files causes QLever's parallel parser to fail when it
     // encounters @prefix declarations in the middle of the stream.
-    const containerInputFiles: string[] = [];
+    //
+    // For each file we record an explicit `--kg-input-file`/`--file-format`
+    // pair (collected in `inputArgs`). We must NOT rely on a shell glob such
+    // as `/data/input_*.ttl`: QLever's `--kg-input-file` (-f) is a plain
+    // boost vector option, NOT multitoken, so a glob expanding to several
+    // filenames binds only the FIRST one to -f and turns the rest into stray
+    // positional arguments — which is exactly why previously "only one file
+    // got loaded". One -f/-F per file also lets us mix formats (.ttl + .nt +
+    // …) inside a single index.
+    const inputArgs: string[] = [];
     for (let i = 0; i < files.length; i++) {
       const srcFile = files[i];
       const ext = path.extname(srcFile).toLowerCase();
       const destName = `input_${i}${ext}`;
       fs.copyFileSync(srcFile, path.join(workDir, destName));
-      containerInputFiles.push(`/data/${destName}`);
+      inputArgs.push(
+        `--kg-input-file '/data/${destName}' --file-format ${formatForFile(srcFile)}`
+      );
     }
-
-    // Detect file format from extensions
-    const fileFormat = detectFileFormat(files);
 
     // Create settings.json for IndexBuilderMain
     // Note: input-files is NOT read by IndexBuilderMain binary directly;
@@ -119,34 +129,35 @@ export async function createAndStartInstance(
     };
     
     fs.writeFileSync(
-      path.join(workDir, `${instance.name}.settings.json`), 
+      path.join(workDir, `${safeName}.settings.json`),
       JSON.stringify(settingsJson, null, 2)
     );
 
-    // Build the glob pattern for input files (e.g. /data/input_*.nq)
-    const inputExt = path.extname(files[0]).toLowerCase();
-    const inputGlob = `/data/input_*${inputExt}`;
-
-    console.log(`📝 [${instance.name}] Building index for ${files.length} file(s) (format: ${fileFormat}, glob: ${inputGlob})...`);
+    console.log(
+      `📝 [${instance.name}] Building index for ${files.length} file(s): ` +
+        files.map((f) => path.basename(f)).join(', ')
+    );
 
     // Build index
-    // We use sh -c as entrypoint so the glob pattern gets shell-expanded
+    // We use sh -c as entrypoint so the binary can be resolved via $PATH.
     const uid = process.getuid?.() || 1000;
     const gid = process.getgid?.() || 1000;
     
     // IMPORTANT: don't hard-code a path like `/qlever/IndexBuilderMain`.
     // Newer `adfreiburg/qlever` images ship the binary in `/app/` (and put
-    // it on $PATH), while older tags kept it in `/qlever/`. Calling it by
-    // bare name lets the shell resolve it via $PATH regardless of the tag,
-    // and we fall back to the old path for really old images.
+    // it on $PATH), while older tags kept it in `/qlever/`.
+    //
+    // Do NOT write `(resolver) --arg ...`: POSIX sh parses that as a subshell
+    // followed by arguments and fails with "Syntax error: word unexpected".
+    // Resolve the executable first, then `exec` it with the real arguments.
     const indexCmd =
-      `(command -v IndexBuilderMain >/dev/null 2>&1 && IndexBuilderMain ` +
-      `|| /app/IndexBuilderMain 2>/dev/null ` +
-      `|| /qlever/IndexBuilderMain)` +
-      ` --index-basename /data/${instance.name}` +
-      ` --settings-file /data/${instance.name}.settings.json` +
-      ` --kg-input-file ${inputGlob}` +
-      ` --file-format ${fileFormat}`;
+      `INDEX_BUILDER="$(command -v IndexBuilderMain 2>/dev/null ` +
+      `|| (test -x /app/IndexBuilderMain && echo /app/IndexBuilderMain) ` +
+      `|| echo /qlever/IndexBuilderMain)"; ` +
+      `exec "$INDEX_BUILDER" ` +
+      `--index-basename '/data/${safeName}' ` +
+      `--settings-file '/data/${safeName}.settings.json' ` +
+      `${inputArgs.join(' ')}`;
 
     const indexContainer = await docker.createContainer({
       Image: QLEVER_IMAGE,
@@ -226,10 +237,19 @@ export async function startInstance(instanceId: string): Promise<string> {
     throw new Error(`Instance ${instanceId} not found`);
   }
 
-  // Check if index files exist
+  // The QLever index basename must match what was used at build time. Use the
+  // sanitized dataset directory name, NOT instance.name (which may contain
+  // spaces / shell-special characters). See createAndStartInstance.
+  const safeName = path.basename(instance.datasetPath);
+
+  // Check if index files exist. QLever writes them as `${safeName}.index.*`,
+  // `${safeName}.vocabulary.*`, etc. — all prefixed with `${safeName}.`. We
+  // exclude the settings file, which is always present even without an index.
   const indexFiles = fs.readdirSync(instance.datasetPath);
-  const hasIndex = indexFiles.some(f => f.includes(instance.name) && !f.endsWith('.ttl'));
-  
+  const hasIndex = indexFiles.some(
+    f => f.startsWith(`${safeName}.`) && !f.endsWith('.settings.json')
+  );
+
   if (!hasIndex) {
     throw new Error('Index files not found. Instance needs to be rebuilt.');
   }
@@ -255,7 +275,7 @@ export async function startInstance(instanceId: string): Promise<string> {
     `exec "$(command -v ServerMain 2>/dev/null ` +
     `|| (test -x /app/ServerMain && echo /app/ServerMain) ` +
     `|| echo /qlever/ServerMain)" ` +
-    `--index-basename /data/${instance.name} ` +
+    `--index-basename '/data/${safeName}' ` +
     `-j 4 ` +
     `--port ${instance.port} ` +
     `-s 30s ` +

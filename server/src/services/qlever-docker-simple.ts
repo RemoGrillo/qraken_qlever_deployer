@@ -13,29 +13,21 @@ const IS_ARM64 = os.arch() === 'arm64';
 let DOCKER_PLATFORM: string | undefined = undefined;
 
 /**
- * Detect the RDF file format from file extensions.
- * Supports: ttl, nt, nq.
+ * Map an RDF file extension to the QLever `--file-format` value.
+ * QLever's IndexBuilder only understands nt|ttl|nq. RDF/XML inputs
+ * (.rdf/.owl) are converted to N-Triples upstream, so a `.owl` reaching
+ * here is a Turtle-serialised ontology → treat as ttl.
  */
-function detectFileFormat(files: string[]): string {
-  const extToFormat: Record<string, string> = {
-    '.ttl': 'ttl',
-    '.nt': 'nt',
-    '.nq': 'nq',
-  };
+const EXT_TO_FORMAT: Record<string, string> = {
+  '.ttl': 'ttl',
+  '.nt': 'nt',
+  '.nq': 'nq',
+  '.owl': 'ttl',
+};
 
-  const formats = new Set(
-    files.map(f => {
-      const ext = path.extname(f).toLowerCase();
-      return extToFormat[ext] || 'ttl';
-    })
-  );
-
-  if (formats.size > 1) {
-    console.warn('⚠️ Mixed file formats detected, using the first file\'s format');
-  }
-
-  const ext = path.extname(files[0]).toLowerCase();
-  return extToFormat[ext] || 'ttl';
+function formatForFile(file: string): string {
+  const ext = path.extname(file).toLowerCase();
+  return EXT_TO_FORMAT[ext] || 'ttl';
 }
 
 interface QleverState {
@@ -108,17 +100,22 @@ export async function buildIndexAndStartServer(
   // Copy each input file separately to the work directory (do NOT concatenate!)
   // Concatenating TTL files causes QLever's parallel parser to fail when it
   // encounters @prefix declarations in the middle of the stream.
-  const containerInputFiles: string[] = [];
+  //
+  // Record one explicit `--kg-input-file`/`--file-format` pair per file. Do
+  // NOT use a shell glob (`/data/input_*.ttl`): QLever's `--kg-input-file`
+  // (-f) is a plain boost vector option, NOT multitoken, so a glob expanding
+  // to several filenames binds only the FIRST to -f and turns the rest into
+  // stray positional args — the reason only one file used to get loaded.
+  const inputArgs: string[] = [];
   for (let i = 0; i < files.length; i++) {
     const srcFile = files[i];
     const ext = path.extname(srcFile).toLowerCase();
     const destName = `input_${i}${ext}`;
     fs.copyFileSync(srcFile, path.join(workDir, destName));
-    containerInputFiles.push(`/data/${destName}`);
+    inputArgs.push(
+      `--kg-input-file /data/${destName} --file-format ${formatForFile(srcFile)}`
+    );
   }
-
-  // Detect file format from extensions
-  const fileFormat = detectFileFormat(files);
 
   // Create settings.json for IndexBuilderMain
   // Note: input-files is NOT read by IndexBuilderMain binary directly;
@@ -134,27 +131,30 @@ export async function buildIndexAndStartServer(
     JSON.stringify(settingsJson, null, 2)
   );
 
-  // Build the glob pattern for input files (e.g. /data/input_*.nq)
-  const inputExt = path.extname(files[0]).toLowerCase();
-  const inputGlob = `/data/input_*${inputExt}`;
-
-  console.log(`📝 Building index for ${files.length} file(s) (format: ${fileFormat}, glob: ${inputGlob})...`);
+  console.log(
+    `📝 Building index for ${files.length} file(s): ` +
+      files.map((f) => path.basename(f)).join(', ')
+  );
 
   // Build index using IndexBuilderMain directly
-  // We use sh -c as entrypoint so the glob pattern gets shell-expanded
+  // We use sh -c as entrypoint so the binary can be resolved via $PATH.
   const uid = process.getuid?.() || 1000;
   const gid = process.getgid?.() || 1000;
   
   // Resolve IndexBuilderMain via $PATH with fallbacks to /app/ and /qlever/
   // so we work across old and new `adfreiburg/qlever` image layouts.
+  //
+  // Do NOT write `(resolver) --arg ...`: POSIX sh parses that as a subshell
+  // followed by arguments and fails with "Syntax error: word unexpected".
+  // Resolve the executable first, then `exec` it with the real arguments.
   const indexCmd =
-    `(command -v IndexBuilderMain >/dev/null 2>&1 && IndexBuilderMain ` +
-    `|| /app/IndexBuilderMain 2>/dev/null ` +
-    `|| /qlever/IndexBuilderMain)` +
-    ` --index-basename /data/${datasetName}` +
-    ` --settings-file /data/${datasetName}.settings.json` +
-    ` --kg-input-file ${inputGlob}` +
-    ` --file-format ${fileFormat}`;
+    `INDEX_BUILDER="$(command -v IndexBuilderMain 2>/dev/null ` +
+    `|| (test -x /app/IndexBuilderMain && echo /app/IndexBuilderMain) ` +
+    `|| echo /qlever/IndexBuilderMain)"; ` +
+    `exec "$INDEX_BUILDER" ` +
+    `--index-basename /data/${datasetName} ` +
+    `--settings-file /data/${datasetName}.settings.json ` +
+    `${inputArgs.join(' ')}`;
 
   const indexContainer = await docker.createContainer({
     Image: QLEVER_IMAGE,

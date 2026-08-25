@@ -3,15 +3,20 @@ import { useNavigate } from 'react-router-dom';
 import { api } from '../lib/api';
 
 const MAX_VISIBLE_FILES = 10;
-const ACCEPTED_EXTENSIONS = ['.nt', '.ttl', '.nq', '.rdf'];
+const ACCEPTED_EXTENSIONS = ['.nt', '.ttl', '.nq', '.rdf', '.owl'];
 
 function isAcceptedFile(name: string): boolean {
   const ext = name.toLowerCase().split('.').pop();
   return ext ? ACCEPTED_EXTENSIONS.includes(`.${ext}`) : false;
 }
 
+// Files that may need RDF/XML → N-Triples conversion. `.rdf` always does;
+// `.owl` usually does (ontologies are typically RDF/XML). The server
+// content-sniffs each `.owl` and passes Turtle-serialised ones through
+// unchanged, so flagging them here is safe.
 function isFileRdf(name: string): boolean {
-  return name.toLowerCase().endsWith('.rdf');
+  const lower = name.toLowerCase();
+  return lower.endsWith('.rdf') || lower.endsWith('.owl');
 }
 
 export default function CreateInstance() {
@@ -63,7 +68,7 @@ export default function CreateInstance() {
       const accepted = allFiles.filter((f) => isAcceptedFile(f.name));
 
       if (accepted.length === 0) {
-        setError('No supported RDF files found in this folder (.nt, .ttl, .nq, .rdf)');
+        setError('No supported RDF files found in this folder (.nt, .ttl, .nq, .rdf, .owl)');
         e.target.value = '';
         return;
       }
@@ -272,7 +277,7 @@ export default function CreateInstance() {
           {/* File / Folder Selection */}
           <div>
             <label className="block text-sm font-medium mb-2">
-              RDF Files (.nt, .ttl, .nq, or .rdf) <span className="text-red-500">*</span>
+              RDF Files (.nt, .ttl, .nq, .rdf, or .owl) <span className="text-red-500">*</span>
             </label>
 
             <div className="flex gap-2 flex-wrap">
@@ -294,7 +299,7 @@ export default function CreateInstance() {
                 <input
                   type="file"
                   multiple
-                  accept=".nt,.ttl,.nq,.rdf"
+                  accept=".nt,.ttl,.nq,.rdf,.owl"
                   onChange={handleFileSelect}
                   disabled={loading}
                   className="hidden"
@@ -377,7 +382,7 @@ export default function CreateInstance() {
                       ({formatFileSize(fileStats.totalSize)})
                       {fileStats.rdfCount > 0 && (
                         <span>
-                          {' '}— <span className="text-amber-600 dark:text-amber-400 font-medium">{fileStats.rdfCount} .rdf</span>
+                          {' '}— <span className="text-amber-600 dark:text-amber-400 font-medium">{fileStats.rdfCount} .rdf/.owl</span>
                         </span>
                       )}
                       {fileStats.ttlCount > 0 && <span> · {fileStats.ttlCount} .ttl</span>}
@@ -505,7 +510,7 @@ export default function CreateInstance() {
             )}
 
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">
-              Select individual files or an entire folder. Supported formats: .ttl, .nt, .nq, .rdf (RDF/XML auto-converted).
+              Select individual files or an entire folder. Supported formats: .ttl, .nt, .nq, .rdf, .owl (RDF/XML auto-converted).
             </p>
           </div>
 
